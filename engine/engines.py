@@ -62,6 +62,15 @@ class CcTvMonitor:
 
         self.lock = threading.Lock()
         self._shutdown_event = threading.Event()
+
+        # These locks must live here, not on CameraManager: the model objects
+        # are shared by every camera pipeline, so per-camera locks serialized
+        # nothing as soon as a second camera was running. ultralytics caches
+        # its predictor on the model instance, so concurrent predict() calls
+        # on one instance are not safe either.
+        self.car_lock = threading.RLock()
+        self.plate_lock = threading.RLock()
+        self.char_lock = threading.RLock()
         self.model_car, self.model_plate, self.model_char = self.loadModels()
         # self.dolatimodel
         self.quality, self.charConfidence, self.plateConfidence, self.port = self.loadConfig()
@@ -350,6 +359,8 @@ class CameraManager:
         self._clients = set()
         self.client_lock = threading.Lock()
         self._latest_frame = None
+        self._latest_seq = None
+        self._processed_seq = None
         self._frame_lock = threading.Lock()
         self._frame_available = threading.Condition(self._frame_lock)
         self.result_frame = None
@@ -366,7 +377,10 @@ class CameraManager:
         self.frame_queue = queue.Queue(maxsize=2)
 
         # ========== DB WRITE QUEUE ==========
-        self.db_queue = queue.Queue()
+        # Bounded: every entry pins a full-resolution frame plus the plate crop
+        # in RAM, so a slow/unreachable PocketBase must not grow it unbounded.
+        self.db_queue = queue.Queue(maxsize=64)
+        self._dropped_db_entries = 0
         self.db_writer_thread = None
 
         # ========== OCR WORKER POOL ==========
@@ -377,21 +391,18 @@ class CameraManager:
         # overlaps CPU work across detections instead of serializing it.
         self._ocr_pool = ThreadPoolExecutor(max_workers=3)
 
-        # YOLOv5 (model_plate / model_char, loaded via torch.hub) is NOT
-        # thread-safe: it caches grid/anchor tensors in module state during
-        # forward, so concurrent calls with different input sizes corrupt each
-        # other ("size of tensor a must match tensor b"). Serialize those calls.
-        # RLock because _process_car_ocr may hold it across the detect_plate_chars
-        # call (which also acquires it) on the same thread.
-        self._model_lock = threading.RLock()
+        # Model serialization locks live on CcTvMonitor (car_lock / plate_lock /
+        # char_lock), because the model instances are shared by all cameras.
 
         # ========== STREAM JPEG PARAMS ==========
         self._jpeg_params = [cv2.IMWRITE_JPEG_QUALITY,
                              50, cv2.IMWRITE_JPEG_OPTIMIZE, 0]
 
         # ========== DB WRITE DEDUP ==========
-        # single-writer (process_frame thread), so no lock needed
+        # Written by the OCR worker pool threads, not only by process_frame,
+        # so it needs a lock of its own.
         self._recent_db_puts = {}
+        self._dedup_lock = threading.Lock()
         self._last_dedup_cleanup = time.time()
         self._DEDUP_CLEANUP_INTERVAL = 30  # seconds
 
@@ -439,7 +450,7 @@ class CameraManager:
             except queue.Empty:
                 pass
 
-    def _join_old_threads(self, timeout: float = 2.0) -> None:
+    def _join_old_threads(self, timeout: float = 1.0) -> None:
         for t in (self.capture_thread, self.process_thread,
                   self.db_writer_thread):
             try:
@@ -459,7 +470,7 @@ class CameraManager:
                 return
         # Reap any stale threads from the previous run before spawning new
         # ones, otherwise two capture loops would read the same RTSP source.
-        self._join_old_threads(timeout=2.0)
+        self._join_old_threads(timeout=1.0)
 
         self.running = True
         self.stop_event.clear()
@@ -498,7 +509,9 @@ class CameraManager:
         except Exception:
             pass
         try:
-            self.db_queue.put(None)
+            self.db_queue.put_nowait(None)
+        except queue.Full:
+            pass
         except Exception:
             pass
         pool = getattr(self, '_ocr_pool', None)
@@ -535,19 +548,39 @@ class CameraManager:
         the queue while the worker is busy writing the first one to disk.
         """
         now = time.time()
-
-        # Periodic cleanup of stale entries to prevent memory growth
-        if now - self._last_dedup_cleanup >= self._DEDUP_CLEANUP_INTERVAL:
-            self._recent_db_puts = {
-                k: ts for k, ts in self._recent_db_puts.items() if now - ts <= 10
-            }
-            self._last_dedup_cleanup = now
-
         key = (entry['rtpath'], entry['number'])
-        if key in self._recent_db_puts:
-            return
-        self._recent_db_puts[key] = now
-        self.db_queue.put(entry)
+
+        with self._dedup_lock:
+            # Periodic cleanup of stale entries to prevent memory growth
+            if now - self._last_dedup_cleanup >= self._DEDUP_CLEANUP_INTERVAL:
+                self._recent_db_puts = {
+                    k: ts for k, ts in self._recent_db_puts.items() if now - ts <= 10
+                }
+                self._last_dedup_cleanup = now
+
+            if key in self._recent_db_puts:
+                return
+            self._recent_db_puts[key] = now
+
+        try:
+            self.db_queue.put_nowait(entry)
+        except queue.Full:
+            # Drop the oldest waiting record instead of growing without bound;
+            # the newest plate is the one worth keeping.
+            try:
+                self.db_queue.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self.db_queue.put_nowait(entry)
+            except queue.Full:
+                pass
+            self._dropped_db_entries += 1
+            if self._dropped_db_entries % 50 == 1:
+                logging.warning(
+                    f"[Camera {self.camera_id}] DB queue full, dropped "
+                    f"{self._dropped_db_entries} record(s) so far"
+                )
 
     def add_client(self) -> str:
         """Register one streaming connection. Returns its token."""
@@ -691,6 +724,7 @@ class CameraManager:
 
                 with self._frame_lock:
                     self._latest_frame = frame
+                    self._latest_seq = seq
 
                 try:
                     self.frame_queue.put_nowait(
@@ -736,8 +770,16 @@ class CameraManager:
             path, counter, regions = item
             with self._frame_lock:
                 frame = self._latest_frame
+                seq = self._latest_seq
             if frame is None or frame.size == 0:
                 continue
+            # The queue carries a notification, not the image, and it can hold
+            # two items pointing at the same newest frame. Re-running the whole
+            # detect+OCR chain on an already processed frame only doubles
+            # latency and double-draws boxes.
+            if seq is not None and seq == self._processed_seq:
+                continue
+            self._processed_seq = seq
 
             try:
                 processed_frame = frame
@@ -777,7 +819,7 @@ class CameraManager:
                 # processed_frame: original frame used for drawing boxes/labels
                 detection_input = masked_frame if self.config.regionMode else processed_frame
 
-                with torch.inference_mode():
+                with self.config.car_lock, torch.inference_mode():
                     car_res = self.config.model_car(
                         detection_input, device=self.config.device, classes=[
                             2, 5, 7],
@@ -785,8 +827,10 @@ class CameraManager:
 
                 ocr_futures = []
                 for res in car_res:
-                    for i in range(len(res.boxes.xyxy)):
-                        x1, y1, x2, y2 = res.boxes.xyxy[i].int().tolist()
+                    # One host transfer per frame instead of one .int().tolist()
+                    # per box (each of those is a full CUDA sync).
+                    boxes = res.boxes.xyxy.cpu().numpy().astype(np.int32).tolist()
+                    for x1, y1, x2, y2 in boxes:
 
                         if self.config.regionMode:
                             region_name = self.get_detection_region(
@@ -829,9 +873,12 @@ class CameraManager:
                 # Wait for all plate recognition for this frame to finish before
                 # publishing, so every label/box is present and there are no
                 # cross-frame races on the shared frame buffer.
+                # Bound the wait for the whole frame, not 5s per car: a single
+                # slow crop must not freeze the stream for N*5 seconds.
+                deadline = time.monotonic() + 1.5
                 for _fut in ocr_futures:
                     try:
-                        _fut.result(timeout=5.0)
+                        _fut.result(timeout=max(0.0, deadline - time.monotonic()))
                     except Exception as e:
                         logging.warning(
                             f"[Camera {self.camera_id}] OCR worker failed: {e}"
@@ -1072,11 +1119,15 @@ class CameraManager:
         plate_min = int(self.config.plateConfidence * 100)
         char_min = float(self.config.charConfidence) * 100
         try:
-            with self._model_lock, torch.inference_mode():
+            with self.config.plate_lock, torch.inference_mode():
                 plate_res = self.config.model_plate.predict(
                     cropped_car, verbose=False, device=self.config.device)[0]
-                for plate_box in plate_res:
-                    x1s, y1s, x2s, y2s = map(int, plate_box.boxes.xyxy[0][::1])
+                # One host transfer per car crop instead of reading a CUDA
+                # tensor element by element for every plate box.
+                pboxes = plate_res.boxes.xyxy.cpu().numpy().astype(np.int32)
+                pconfs = plate_res.boxes.conf.cpu().numpy()
+                for p_i in range(len(pboxes)):
+                    x1s, y1s, x2s, y2s = pboxes[p_i].tolist()
                     if (y1s >= y2s or x1s >= x2s or
                         y1s < 0 or x1s < 0 or
                         y2s > cropped_car.shape[0] or
@@ -1084,7 +1135,7 @@ class CameraManager:
                         continue
                     cv2.rectangle(cropped_car, (x1s, y1s),
                                   (x2s, y2s), (0, 255, 55), 2)
-                    plate_conf = int(plate_box.boxes.conf[0]*100)
+                    plate_conf = int(pconfs[p_i]*100)
 
                     if plate_conf < plate_min:
 
@@ -1180,18 +1231,25 @@ class CameraManager:
         chars = []
         confidences = []
 
-        char_res = self.config.model_char.predict(
-            cropped_plate, verbose=False, device=self.config.device)[0]
+        # Serialized against every other camera: model_char is one shared
+        # ultralytics instance (it caches its predictor internally).
+        with self.config.char_lock, torch.inference_mode():
+            char_res = self.config.model_char.predict(
+                cropped_plate, verbose=False, device=self.config.device)[0]
 
         boxes = char_res.boxes
 
         if boxes is not None and len(boxes) > 0:
 
-            order = boxes.xyxy[:, 0].argsort()
+            # Bulk copy once: indexing CUDA tensors per character (and iterating
+            # a CUDA argsort result) synced with the GPU ~8x per plate.
+            xyxy = boxes.xyxy.cpu().numpy()
+            cls_arr = boxes.cls.cpu().numpy()
+            conf_arr = boxes.conf.cpu().numpy()
 
-            for idx in order:
-                cls_id = int(boxes.cls[idx])
-                conf = float(boxes.conf[idx])
+            for idx in np.argsort(xyxy[:, 0]):
+                cls_id = int(cls_arr[idx])
+                conf = float(conf_arr[idx])
 
                 chars.append(self.config.params.persian_letter[cls_id])
                 confidences.append(conf)

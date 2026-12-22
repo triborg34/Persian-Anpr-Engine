@@ -169,25 +169,39 @@ def cpu_stats():
         "model": platform.processor() or platform.machine(),
     }
 async def generate_rtsp(source, request):
-    cam = FreshestFrame(source) if isinstance(source, str) else FreshestFrame(str(source))
+    # Opening the capture blocks for seconds and read()+imencode costs ~5.6ms
+    # per 1080p frame; running either on the event loop stalls every other
+    # request of the whole API.
+    cam = await asyncio.to_thread(FreshestFrame, str(source))
     jpeg_params = [cv2.IMWRITE_JPEG_QUALITY, 80, cv2.IMWRITE_JPEG_OPTIMIZE, 0]
+
+    def _read_jpeg():
+        success, frame = cam.read()
+        if frame is None:
+            return None
+        ok, jpeg = cv2.imencode(".jpg", frame, jpeg_params)
+        return jpeg.tobytes() if ok else None
+
     try:
         while True:
             if await request.is_disconnected():
                 break
-            success, frame = cam.read()
-            if frame is None:
+            payload = await asyncio.to_thread(_read_jpeg)
+            if payload is None:
                 await asyncio.sleep(0.01)
                 continue
-            _, jpeg = cv2.imencode(".jpg", frame, jpeg_params)
             yield (
                 b"--frame\r\n"
                 b"Content-Type: image/jpeg\r\n\r\n"
-                + jpeg.tobytes()
+                + payload
                 + b"\r\n"
             )
     finally:
-        cam.release()
+        # Stop the reader immediately, then join/release off the loop (release
+        # can block up to RELEASE_TIMEOUT seconds). No await here: this runs on
+        # generator close, where awaiting can be cancelled mid-way.
+        cam.running = False
+        threading.Thread(target=cam.release, daemon=True).start()
 
 
 @app.post("/utils/iprelay")
