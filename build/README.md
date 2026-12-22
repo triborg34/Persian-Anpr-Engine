@@ -11,8 +11,14 @@ dist/PersianANPR-Setup-<ver>.exe         Inno Setup installer (--installer)
 ## Requirements (on the build machine)
 
 - Windows x64, Python 3.10+
-- engine dependencies installed in the active interpreter:
-  `pip install -r engine/requirements.txt` (see the note below) `pip install pyinstaller`
+- engine dependencies installed in the active interpreter, plus
+  `pip install pyinstaller`
+  - `engine/requirements.txt` cannot be installed as-is: it pins three
+    versions that do not exist on PyPI (`pandas==3.0.3`, `numpy==2.4.6`,
+    `onnxruntime-gpu==1.24.1`) and lists Windows-only build tools. Install
+    what the engine actually imports (fastapi, uvicorn, ultralytics, torch,
+    opencv-python, requests, psutil, python-dotenv, onvif-zeep, WSDiscovery,
+    nrcpy) or fix the pins first.
 - `engine/build/web/` — the Flutter web panel must already be built there
   (`api.py` mounts it at `/web/app`; the app refuses to start without it)
 - `engine/model/` — the YOLO weights (`yolov8n.pt`, `plate_det_model.pt`,
