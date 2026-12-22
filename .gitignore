@@ -52,3 +52,7 @@ engine/regions3.json
 engine/somengine.py
 engine/log.txt
 engine/model
+# setup builder output
+dist/
+build/work/
+__pycache__/

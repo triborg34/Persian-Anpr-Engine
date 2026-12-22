@@ -1,6 +1,7 @@
 import tkinter as tk
 from tkinter import ttk
 import subprocess
+import sys
 import threading
 import logging
 import os
@@ -10,7 +11,12 @@ logging.basicConfig(
     format='[%(asctime)s] [%(levelname)s] %(message)s',
 )
 
-EXE_PATH = os.environ.get("ANPR_EXE_PATH", "api.exe")
+# Resolve api.exe next to this launcher instead of the current directory, so
+# the built starter.exe works from a Start Menu shortcut (whose "Start in"
+# folder is not the install dir).
+BASE_DIR = os.path.dirname(os.path.abspath(
+    sys.executable if getattr(sys, "frozen", False) else __file__))
+EXE_PATH = os.environ.get("ANPR_EXE_PATH") or os.path.join(BASE_DIR, "api.exe")
 POCKETBASE_PORT = 8090
 
 
